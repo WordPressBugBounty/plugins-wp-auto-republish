@@ -4,9 +4,11 @@
  *
  * Buckets (all filterable):
  *  - auth:     failed credential attempts per IP — 10 per 15 minutes, then
- *              every credentialed request from that IP gets 429 until the
- *              window ends. Requests without credentials (the normal 401
- *              discovery step) are not counted.
+ *              further failed attempts from that IP get 429 until the
+ *              window ends. A valid credential is never refused (2.1.2), so
+ *              users sharing an egress IP are not locked out. Requests
+ *              without credentials (the normal 401 discovery step) are not
+ *              counted.
  *  - call:     tools/call per user — 120 per 10 minutes.
  *  - register: dynamic client registrations per IP — 20 per hour.
  *
@@ -22,12 +24,16 @@
 
 namespace RevivePress\AI\Mcp;
 
+
+use RevivePress\Helpers\Hooker;
 defined( 'ABSPATH' ) || exit;
 
 /**
  * Transient-backed counters.
  */
 final class RateLimiter {
+
+	use Hooker;
 
 	/**
 	 * Transient prefix shared by every counter.
@@ -67,7 +73,7 @@ final class RateLimiter {
 		 * @param string $bucket 'auth' (failed auth per IP), 'call' (tools/call
 		 *                       per user) or 'register' (client registrations per IP).
 		 */
-		$limit = (array) \apply_filters( 'revivepress/mcp/rate_limit', $default, $bucket );
+		$limit = (array) self::do_filter( 'mcp/rate_limit', $default, $bucket );
 
 		return array(
 			\max( 1, (int) ( isset( $limit[0] ) ? $limit[0] : $default[0] ) ),
@@ -92,7 +98,7 @@ final class RateLimiter {
 		 *
 		 * @param string $ip REMOTE_ADDR.
 		 */
-		return (string) \apply_filters( 'revivepress/mcp/client_ip', $ip );
+		return (string) self::do_filter( 'mcp/client_ip', $ip );
 	}
 
 	/**

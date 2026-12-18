@@ -13,8 +13,9 @@
  *
  * Access (checked in this order):
  *  1. `Origin`, when sent, must be this site (DNS-rebinding guard) → 403.
- *  2. MCP must be turned on in RevivePress → AI → 403.
- *  3. Failed-auth lockout per IP → 429 + Retry-After.
+ *  2. MCP must be turned on in RevivePress → AI Tools → 403.
+ *  3. Failed-auth lockout per IP → 429 + Retry-After, for failed
+ *     credentials only (a valid one is never refused).
  *  4. A credential: Application Password or OAuth bearer (see Auth); cookie
  *     sessions are refused → 401 + WWW-Authenticate pointing at the
  *     protected resource metadata.
@@ -35,6 +36,7 @@ namespace RevivePress\AI\Mcp;
 use RevivePress\AI\Support;
 use RevivePress\AI\Settings;
 use RevivePress\AI\Mcp\OAuth\Store;
+use RevivePress\Helpers\Hooker;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -42,6 +44,8 @@ defined( 'ABSPATH' ) || exit;
  * MCP endpoint.
  */
 final class Server {
+
+	use Hooker;
 
 	/**
 	 * Supported protocol revisions, newest first.
@@ -74,7 +78,6 @@ final class Server {
 		Auth::register();
 
 		\add_action( 'rest_api_init', array( $this, 'register_routes' ) );
-		\add_filter( 'rest_request_after_callbacks', array( $this, 'rewrite_invalid_json' ), 10, 3 );
 		// After core's own rest_post_dispatch callbacks (e.g. the Allow header).
 		\add_filter( 'rest_post_dispatch', array( $this, 'rewrite_core_errors' ), 20, 3 );
 		\add_filter( 'rest_pre_serve_request', array( $this, 'serve_empty_202' ), 10, 4 );
@@ -145,21 +148,21 @@ final class Server {
 
 		// 2. Switched on?
 		if ( ! Settings::get( 'mcp_enabled' ) ) {
-			return self::rpc_error( null, self::FORBIDDEN, 'The RevivePress MCP server is turned off. A site administrator can turn it on under RevivePress → AI.', 403 );
+			return self::rpc_error( null, self::FORBIDDEN, 'The RevivePress MCP server is turned off. A site administrator can turn it on under RevivePress → AI Tools.', 403 );
 		}
 
-		// 3 + 4. Credential.
+		// 3 + 4. Credential. A valid token or Application Password is never
+		// refused by the failed-attempt lockout (2.1.2): many users can share
+		// one egress IP, so only further failures from that address get 429.
 		$auth = Auth::context();
-		$ip   = RateLimiter::ip();
 
-		if ( \in_array( $auth['type'], array( 'oauth', 'app_password', 'invalid_bearer' ), true ) ) {
+		if ( 'invalid_bearer' === $auth['type'] ) {
+			$ip   = RateLimiter::ip();
 			$wait = RateLimiter::blocked_for( 'auth', $ip );
 			if ( $wait ) {
 				return self::too_many( $wait );
 			}
-		}
 
-		if ( 'invalid_bearer' === $auth['type'] ) {
 			RateLimiter::hit( 'auth', $ip );
 			return self::unauthorized( 'The access token is invalid or expired.', 'invalid_token' );
 		}
@@ -233,28 +236,9 @@ final class Server {
 		 *
 		 * @param string[] $allowed Origins like `https://example.com`.
 		 */
-		$allowed = (array) \apply_filters( 'revivepress/mcp/allowed_origins', $allowed );
+		$allowed = (array) self::do_filter( 'mcp/allowed_origins', $allowed );
 
 		return \in_array( $origin, \array_map( 'strtolower', $allowed ), true );
-	}
-
-	/**
-	 * Core rejects a malformed JSON body (sent as application/json) before
-	 * the callback runs; answer with a JSON-RPC parse error instead.
-	 *
-	 * @param \WP_REST_Response|\WP_Error|mixed $response Result so far.
-	 * @param array                            $handler  Route handler.
-	 * @param \WP_REST_Request                 $request  Request.
-	 *
-	 * @return \WP_REST_Response|\WP_Error|mixed
-	 */
-	public function rewrite_invalid_json( $response, $handler, $request ) {
-		if ( \is_wp_error( $response ) && 'rest_invalid_json' === $response->get_error_code() && $request instanceof \WP_REST_Request
-			&& '/' . Support::REST_NAMESPACE . self::ROUTE === \untrailingslashit( $request->get_route() ) ) {
-			return self::rpc_error( null, self::PARSE_ERROR, 'Parse error: the body is not valid JSON.', 400 );
-		}
-
-		return $response;
 	}
 
 	/**
@@ -289,8 +273,13 @@ final class Server {
 			return $response;
 		}
 
+		// Core rejects a malformed JSON body (sent as application/json)
+		// before the callback runs.
 		if ( 'rest_invalid_json' === $code ) {
-			return self::rpc_error( null, self::PARSE_ERROR, 'Parse error: the body is not valid JSON.', 400 );
+			$parse_error = self::rpc_error( null, self::PARSE_ERROR, 'Parse error: the body is not valid JSON.', 400 );
+			$parse_error->header( 'Allow', 'POST' );
+
+			return $parse_error;
 		}
 
 		if ( \in_array( $code, array( 'invalid_username', 'invalid_email', 'incorrect_password', 'application_passwords_disabled', 'application_passwords_disabled_for_user', 'rest_not_logged_in' ), true ) || 401 === $response->get_status() ) {

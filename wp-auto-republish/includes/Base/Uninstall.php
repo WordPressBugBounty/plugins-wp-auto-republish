@@ -62,17 +62,31 @@ class Uninstall
 	 */
 	public static function uninstall() {
 		if ( ! is_multisite() ) {
-			self::maybe_remove_options();
+			if ( self::maybe_remove_options() ) {
+				self::remove_user_meta();
+			}
 			return;
 		}
 
 		// Every site, including archived/spammed/deleted-flagged ones: they
 		// still hold the plugin's tables and options.
+		$all_opted_in = true;
+		$visited      = 0;
 		self::for_each_site(
-			function () {
-				self::maybe_remove_options();
+			function () use ( &$all_opted_in, &$visited ) {
+				++$visited;
+				if ( ! self::maybe_remove_options() ) {
+					$all_opted_in = false;
+				}
 			}
 		);
+
+		// The usermeta table is shared by the whole network: remove the
+		// plugin's user meta only when every site opted in to data removal,
+		// so one site's choice never wipes another site's per-user state.
+		if ( $all_opted_in && $visited > 0 ) {
+			self::remove_user_meta();
+		}
 	}
 
 	/**
@@ -104,15 +118,22 @@ class Uninstall
 	}
 
 	/**
-	 * Remove data only if the per-site uninstall opt-in is enabled.
+	 * Remove data only if the per-site uninstall opt-in is enabled. User meta
+	 * is network-wide, so it is left to uninstall().
+	 *
+	 * @since 2.1.2 Returns whether the site opted in; no longer removes user meta.
+	 *
+	 * @return bool Whether this site opted in (and its data was removed).
 	 */
 	private static function maybe_remove_options() {
 		$options = get_option( 'wpar_plugin_settings' );
 		if ( ! isset( $options['wpar_remove_plugin_data'] ) || ! ( $options['wpar_remove_plugin_data'] == 1 ) ) {
-			return;
+			return false;
 		}
 
-		self::remove_options();
+		self::remove_options( false );
+
+		return true;
 	}
 
 	/**
@@ -134,25 +155,39 @@ class Uninstall
 			'wpar_plugin_no_thanks_rating_notice',
 			'wpar_plugin_installed_time',
 			'wpar_plugin_dismissed_time',
+			'rvp_rating_notice',
 			'revivepress_hide_permalink_notice',
 			'rvp_social_accounts',
+			'rvp_social_accounts_lock',
+			'rvp_rewrite_merge_since',
 			'rvp_social_health',
 			'wpar_facebook_accounts_db',
 			'wpar_twitter_accounts_db',
 			'wpar_linkedin_accounts_db',
 			'wpar_pinterest_accounts_db',
 			'wpar_tumblr_accounts_db',
-			// AI layer settings.
+			// AI layer settings, and the usage journal (monthly totals and
+			// recent requests).
 			'revivepress_ai',
+			'rvp_ai_usage',
+			'rvp_ai_usage_log',
 			// Insights (Results screen) settings.
 			'rvp_insights',
+			// Monthly client report settings and run state.
+			'rvp_client_report',
+			'rvp_client_report_state',
 			// Search & SEO: Google client + tokens, IndexNow key, sync run
 			// state and the pending IndexNow queue.
 			'rvp_seo',
 			'rvp_seo_sync_state',
 			'rvp_seo_indexnow_queue',
+			// Losing traffic / seasonal peaks computed from Search Console.
+			'rvp_seo_signals',
 			// Social re-share queue run state.
 			'rvp_social_queue',
+			// Newsletter digest: API keys (autoload off) and run state.
+			'rvp_digest_keys',
+			'rvp_digest_state',
 		);
 
 		return array_merge( $options, self::get_engine_options() );
@@ -177,6 +212,7 @@ class Uninstall
 			'revivepress_install_date',
 			'revivepress_state',
 			'revivepress_cycle_lock',
+			'revivepress_light_reconcile',
 			'rvp_social_queue_lock', // Engine\Lock row of the social re-share queue.
 			'rvp_unify_lock',
 			'rvp_log_migrated',
@@ -184,6 +220,8 @@ class Uninstall
 			'rvp_logs_schema',
 			'rvp_log_shares_normalized',
 			'rvp_log_queue_normalized',
+			// Tools\SettingsLayout: settings rewritten for 2.1.1 meanings.
+			'rvp_settings_layout',
 			'rvp_schedules_state',
 			'rvp3_cursor',
 			'rvp_schedules_schema',
@@ -195,12 +233,17 @@ class Uninstall
 			'rvp_oauth_schema',
 			// Schema marker of the Insights view counter table.
 			'rvp_stats_schema',
+			// Schema marker of the Insights hourly view counter table.
+			'rvp_stats_hours_schema',
 			// Schema marker of the Search Console data table.
 			'rvp_seo_schema',
 			// Content calendar: original slots of runs moved earlier.
 			// (Link opportunity metas `_rvp_link_*` go with the `_rvp_`
 			// post meta prefix.)
 			'rvp_calendar_moves',
+			// Engine\Lock row of the newsletter digest.
+			'rvp_digest_lock',
+			'rvp_lock_ai_usage', // Engine\Lock row of AI\Usage::add() (2.1.1).
 		);
 	}
 
@@ -224,6 +267,7 @@ class Uninstall
 			'revivepress/social/retry_bluesky',
 			'revivepress/social/retry_telegram',
 			'revivepress/social/retry_discord',
+			'revivepress/social/retry_google_business',
 			'revivepress/process_facebook_share',
 			'revivepress/process_twitter_share',
 			'revivepress/process_pinterest_share',
@@ -254,11 +298,14 @@ class Uninstall
 			'revivepress/logs/migrate_chunk',
 			'revivepress/insights/cleanup',
 			'revivepress/insights/weekly_report',
+			'revivepress/insights/client_report',
 			'revivepress/seo/sync',
 			'revivepress/seo/sync_continue',
 			'revivepress/seo/indexnow',
 			'revivepress/social/queue',
 			'revivepress/social/card',
+			'revivepress/title_test',
+			'revivepress/digest/send',
 		);
 	}
 
@@ -287,7 +334,13 @@ class Uninstall
 			'rvp_oauth_pending_linkedin',
 			'rvp_oauth_pending_threads',
 			'rvp_oauth_pending_instagram',
+			'rvp_oauth_pending_google_business',
 			'rvp_social_queue_lock',
+			// "From the archive" block's cached post IDs.
+			'rvp_archive_block',
+			// Title tests: daily check for tests without a queued job (cleared
+			// on deactivation so reactivation re-arms them at once).
+			'rvp_title_test_check',
 		);
 	}
 
@@ -310,6 +363,9 @@ class Uninstall
 			)
 		);
 
+		// Rule rotation cycles (Engine\Selector, plain options).
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s", $wpdb->esc_like( 'rvp_rule_cycle_' ) . '%' ) );
+
 		// AI layer: MCP rate-limit counters and markers (`rvp_mcp_*`), and
 		// AI budgets, Assistant chats/pending actions and the provider
 		// capability cache (`rvp_ai_*`).
@@ -317,7 +373,9 @@ class Uninstall
 		// rate-limit counters (`rvp_insights_*`).
 		// Search & SEO: OAuth pending marker, URL-miss cache, IndexNow retry
 		// counter (`rvp_seo_*`).
-		foreach ( array( 'rvp_mcp_', 'rvp_ai_', 'rvp_insights_', 'rvp_seo_' ) as $prefix ) {
+		// Content Health: overlap scan cache (`rvp_health_*`).
+		// Plus the social card warm-up throttle (`rvp_card_warm_*`).
+		foreach ( array( 'rvp_mcp_', 'rvp_ai_', 'rvp_insights_', 'rvp_seo_', 'rvp_health_', 'rvp_card_' ) as $prefix ) {
 			$wpdb->query(
 				$wpdb->prepare(
 					"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s",
@@ -337,10 +395,34 @@ class Uninstall
 	}
 
 	/**
+	 * Delete the plugin's per-user state (`rvp_*` / `wpar_*` user meta, such
+	 * as the social health notice dismissal). The usermeta table is
+	 * network-wide on multisite.
+	 *
+	 * @since 2.1.2
+	 */
+	public static function remove_user_meta() {
+		global $wpdb;
+
+		$user_where = $wpdb->prepare(
+			'WHERE meta_key LIKE %s OR meta_key LIKE %s',
+			$wpdb->esc_like( 'rvp_' ) . '%',
+			$wpdb->esc_like( 'wpar_' ) . '%'
+		);
+		$wpdb->query( "DELETE FROM {$wpdb->usermeta} {$user_where}" ); // phpcs:ignore
+	}
+
+	/**
 	 * Remove all plugin data for the current site: options, transients, post
 	 * and user metas, legacy posts, the plugin's tables and legacy caps.
+	 *
+	 * @since 2.1.2 Added the `$user_meta` parameter.
+	 *
+	 * @param bool $user_meta Optional. Also remove the plugin's user meta. The
+	 *                        usermeta table is shared by every site of a
+	 *                        network. Default true.
 	 */
-	public static function remove_options() {
+	public static function remove_options( $user_meta = true ) {
 		global $wpdb;
 
 		foreach ( self::get_options() as $option ) {
@@ -353,13 +435,9 @@ class Uninstall
 		// Delete post meta (prefix anchored, so other plugins' metas stay untouched).
 		$wpdb->query( "DELETE FROM {$wpdb->postmeta} WHERE " . self::post_meta_condition() ); // phpcs:ignore
 
-		// Delete per-user state (the social health notice dismissal).
-		$user_where = $wpdb->prepare(
-			'WHERE meta_key LIKE %s OR meta_key LIKE %s',
-			$wpdb->esc_like( 'rvp_' ) . '%',
-			$wpdb->esc_like( 'wpar_' ) . '%'
-		);
-		$wpdb->query( "DELETE FROM {$wpdb->usermeta} {$user_where}" ); // phpcs:ignore
+		if ( $user_meta ) {
+			self::remove_user_meta();
+		}
 
 		// Delete the legacy post types. Not licence-gated: a free build (or a
 		// premium one whose licence lapsed) inherits these rows from 1.x / Pro
@@ -395,6 +473,7 @@ class Uninstall
 		// Drop the Insights daily view counter table (premium-only class, so
 		// named literally like the log table).
 		self::drop_table( $wpdb->prefix . 'rvp_stats' );
+		self::drop_table( $wpdb->prefix . 'rvp_stats_hours' );
 
 		// Drop the Search Console data table (premium-only class, so named
 		// literally like the log table).
@@ -437,10 +516,10 @@ class Uninstall
 	/**
 	 * Remove the capabilities of the post types removed in 2.0.
 	 *
-	 * Uninstall ships in the free build, so the cap map is inlined rather than
-	 * referencing the premium Capabilities/Extras classes.
+	 * Uninstall ships in the free build; the premium Core\Premium\Capabilities
+	 * calls this too, on activation, deactivation and once after upgrading.
 	 */
-	private static function remove_legacy_caps() {
+	public static function remove_legacy_caps() {
 		$caps = array();
 
 		foreach ( self::LEGACY_POST_TYPES as $singular ) {

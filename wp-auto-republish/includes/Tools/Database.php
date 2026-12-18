@@ -15,9 +15,12 @@ use RevivePress\Helpers\Hooker;
 use RevivePress\Helpers\Scheduler;
 use RevivePress\Helpers\HelperFunctions;
 use RevivePress\Engine\Schedule\Manager;
+use RevivePress\Engine\Schedule\Config;
 use RevivePress\Core\Rules\RuleStore;
 use RevivePress\Base\Uninstall;
 use RevivePress\Engine\ScheduleStore;
+use RevivePress\Engine\SaveFilters;
+use RevivePress\Engine\Scheduler as EngineScheduler;
 defined( 'ABSPATH' ) || exit;
 /**
  * Tools page maintenance actions (reset, cleanup, de-schedule, re-generate,
@@ -38,16 +41,23 @@ class Database {
     const CLEANUP_MAX_BATCHES = 20;
 
     /**
-     * Register hooks. Each tool is a `revivepress/tools/{action}` filter that
-     * returns the message shown to the user.
+     * Tool action => method that runs it and returns the message shown.
+     *
+     * @since 2.1.1
+     */
+    const TOOLS = array(
+        'remove_data'         => 'remove_data',
+        'remove_meta'         => 'run_cleanup',
+        'deschedule_posts'    => 'deschedule_posts',
+        'regenerate_schedule' => 'regenerate_schedule',
+        'recreate_tables'     => 'maybe_recreate_actionscheduler_tables',
+    );
+
+    /**
+     * Register hooks.
      */
     public function register() {
         $this->action( 'rest_api_init', 'register_routes' );
-        $this->filter( 'revivepress/tools/remove_data', 'remove_data' );
-        $this->filter( 'revivepress/tools/remove_meta', 'run_cleanup' );
-        $this->filter( 'revivepress/tools/deschedule_posts', 'deschedule_posts' );
-        $this->filter( 'revivepress/tools/regenerate_schedule', 'regenerate_schedule' );
-        $this->filter( 'revivepress/tools/recreate_tables', 'maybe_recreate_actionscheduler_tables' );
         $this->action( 'revivepress/deschedule_posts_task', 'deschedule_posts_task' );
     }
 
@@ -73,21 +83,12 @@ class Database {
      */
     public function tools_actions( \WP_REST_Request $request ) {
         $action = \sanitize_key( (string) $request->get_param( 'action' ) );
-        // Allow-list: the action name is interpolated into a hook name, so an
-        // arbitrary value would let an admin request fire unrelated filters.
-        $allowed = array(
-            'remove_data',
-            'remove_meta',
-            'deschedule_posts',
-            'regenerate_schedule',
-            'recreate_tables'
-        );
-        if ( !\in_array( $action, $allowed, true ) ) {
+        if ( !isset( self::TOOLS[$action] ) ) {
             return new \WP_Error('revivepress_invalid_tool', \__( 'Unknown maintenance action.', 'wp-auto-republish' ), array(
                 'status' => 400,
             ));
         }
-        return $this->do_filter( 'tools/' . $action, __( 'Something went wrong.', 'wp-auto-republish' ), $request );
+        return $this->{self::TOOLS[$action]}();
     }
 
     /**
@@ -128,7 +129,9 @@ class Database {
             'wpar_linkedin_accounts_db',
             'wpar_pinterest_accounts_db',
             'wpar_tumblr_accounts_db',
-            'rvp_seo'
+            'rvp_seo',
+            // Newsletter digest API keys (2.1.1).
+            'rvp_digest_keys',
         );
     }
 
@@ -146,7 +149,16 @@ class Database {
         // Connections are not settings either: the reset used to sign out
         // every social account and the Search Console connection, which the
         // user then had to set up again on each network's developer site.
-        foreach ( array_diff( Uninstall::get_options(), Uninstall::get_engine_options(), self::connection_options() ) as $option ) {
+        //
+        // Nor is the AI usage journal: a reset must not erase the cost history
+        // or the month's spend that the monthly token limit counts against.
+        $history = array('rvp_ai_usage', 'rvp_ai_usage_log');
+        foreach ( array_diff(
+            Uninstall::get_options(),
+            Uninstall::get_engine_options(),
+            self::connection_options(),
+            $history
+        ) as $option ) {
             delete_option( $option );
         }
         // Search & SEO keeps its Google connection and IndexNow key; its
@@ -170,6 +182,14 @@ class Database {
         // rule and run a reconciliation pass to rebuild missing actions.
         $manager = new Manager();
         foreach ( RuleStore::enabled_ids( 200 ) as $rule_id ) {
+            // A rule whose one-time schedule already ran (idle row, run
+            // counted) stays finished instead of running again. One left idle
+            // without having run (an interrupted write) is repaired.
+            $row = ScheduleStore::row( 'rule', (int) $rule_id );
+            $rule = RuleStore::get( (int) $rule_id );
+            if ( $row && ScheduleStore::IDLE === $row['state'] && $rule && (int) $rule['occurrences'] > 0 && !Config::is_recurring( RuleStore::schedule_from_config( RuleStore::config( (int) $rule_id ) ) ) ) {
+                continue;
+            }
             $manager->enable(
                 'rule',
                 (int) $rule_id,
@@ -177,7 +197,17 @@ class Database {
                 'rule'
             );
         }
-        $this->schedule_single_action( time() + 2, 'revivepress/tick' );
+        // One engine cycle now, in the engine's own group (like
+        // SingleRepublish): the legacy default group left a stray tick
+        // beside the recurring one.
+        $this->schedule_single_action(
+            time() + 2,
+            EngineScheduler::HOOK_TICK,
+            array(),
+            5,
+            false,
+            EngineScheduler::GROUP
+        );
         return __( 'Republish Schedule re-generation started. It might take a couple of minutes.', 'wp-auto-republish' );
     }
 
@@ -248,6 +278,10 @@ class Database {
             )),
         ) );
         $page = 0;
+        // Batch actions are spaced from one running counter across pages, so
+        // a later page does not start back at the first slot and overlap the
+        // batches already queued.
+        $slot = 0;
         do {
             $batch = $this->get_posts( array_merge( $args, array(
                 'numberposts' => self::CLEANUP_BATCH_SIZE,
@@ -257,7 +291,12 @@ class Database {
             if ( empty( $batch ) ) {
                 break;
             }
-            $this->schedule_batch_actions( $batch, 'revivepress/deschedule_posts_task' );
+            // Same chunks and spacing as schedule_batch_actions() (50 IDs,
+            // 10 seconds apart), with the slot carried over between pages.
+            foreach ( array_chunk( $batch, 50 ) as $chunk ) {
+                ++$slot;
+                $this->schedule_single_action( time() + 10 * $slot, 'revivepress/deschedule_posts_task', array($chunk) );
+            }
             ++$page;
         } while ( count( $batch ) === self::CLEANUP_BATCH_SIZE );
         return __( 'Post de-scheduling started. It might take a couple of minutes.', 'wp-auto-republish' );
@@ -279,19 +318,13 @@ class Database {
             }
             // Runs from Action Scheduler (no user), where kses is active:
             // re-saving the post would strip iframes/scripts from its content.
-            $had_kses = false !== \has_filter( 'content_save_pre', 'wp_filter_post_kses' );
-            \kses_remove_filters();
-            try {
-                \wp_update_post( array(
+            SaveFilters::suspend( function () use($post_id, $pub_date) {
+                return \wp_update_post( array(
                     'ID'            => $post_id,
                     'post_date'     => $pub_date,
                     'post_date_gmt' => \get_gmt_from_date( $pub_date ),
                 ) );
-            } finally {
-                if ( $had_kses ) {
-                    \kses_init_filters();
-                }
-            }
+            } );
             $this->delete_meta( $post_id, '_wpar_original_pub_date' );
         }
     }
@@ -351,12 +384,7 @@ class Database {
      * @return bool
      */
     private function is_woocommerce_active() {
-        // @codeCoverageIgnoreStart
-        if ( !function_exists( 'is_plugin_active' ) ) {
-            include_once ABSPATH . 'wp-admin/includes/plugin.php';
-        }
-        // @codeCoverageIgnoreEnd
-        return is_plugin_active( 'woocommerce/woocommerce.php' ) && function_exists( 'is_woocommerce' );
+        return class_exists( 'WooCommerce' );
     }
 
 }

@@ -16,6 +16,7 @@
 namespace RevivePress\Engine;
 
 use RevivePress\Engine\Schedule\Manager;
+use RevivePress\Core\Rules\RuleEngine;
 use RevivePress\Core\Rules\RuleStore;
 use RevivePress\Helpers\Hooker;
 use RevivePress\Helpers\HelperFunctions;
@@ -121,12 +122,88 @@ final class Coordinator {
             10,
             1
         );
+        // A trashed post stops its pending run; a deleted post also loses its
+        // schedule row.
+        $this->action(
+            'wp_trash_post',
+            'on_post_trashed',
+            10,
+            1
+        );
+        $this->action(
+            'before_delete_post',
+            'on_post_deleted',
+            10,
+            1
+        );
         \add_action(
             Scheduler::HOOK_MIGRATE,
             array('RevivePress\\Engine\\Migration', 'run_batch'),
             10,
             1
         );
+    }
+
+    /**
+     * Disarm the pending run of a post moved to the Trash.
+     *
+     * Otherwise the run fires on the trashed post and applies the
+     * schedule's "when finished" status, which takes the post out of the
+     * Trash, and a recurring series keeps logging a failure every period.
+     * The post's stored schedule is kept: saving the post after restoring
+     * it arms the schedule again.
+     *
+     * @since 2.1.2
+     *
+     * @param int $post_id Post ID.
+     *
+     * @return void
+     */
+    public function on_post_trashed( $post_id ) {
+        // Never scheduled: skip the table lookup on bulk deletes.
+        if ( in_array( \get_post_type( (int) $post_id ), array(
+            'revision',
+            'attachment',
+            'nav_menu_item',
+            'customize_changeset',
+            'oembed_cache'
+        ), true ) ) {
+            return;
+        }
+        $row = ScheduleStore::row( 'post', (int) $post_id );
+        if ( $row && ScheduleStore::IDLE !== $row['state'] ) {
+            $this->manager->disable( 'post', (int) $post_id );
+        }
+    }
+
+    /**
+     * Remove the schedule of a post being deleted permanently.
+     *
+     * @since 2.1.2
+     *
+     * @param int $post_id Post ID.
+     *
+     * @return void
+     */
+    public function on_post_deleted( $post_id ) {
+        // Never scheduled: skip the table lookup on bulk deletes.
+        if ( in_array( \get_post_type( (int) $post_id ), array(
+            'revision',
+            'attachment',
+            'nav_menu_item',
+            'customize_changeset',
+            'oembed_cache'
+        ), true ) ) {
+            return;
+        }
+        $row = ScheduleStore::row( 'post', (int) $post_id );
+        if ( !$row ) {
+            return;
+        }
+        if ( ScheduleStore::IDLE !== $row['state'] ) {
+            $this->manager->disable( 'post', (int) $post_id );
+        }
+        ScheduleStore::delete( 'post', (int) $post_id );
     }
 
     /**
@@ -154,7 +231,10 @@ final class Coordinator {
             // Request context: light pass gated by a cheap indexed pre-check
             // so ordinary page loads do zero extra work when nothing is due.
             $now = Clock::now();
-            if ( ScheduleStore::needs_recovery( $now ) ) {
+            // At most once a minute: a row stays due until Action Scheduler
+            // runs it, and on a site without a real cron that can take a
+            // while. The lock is left to expire, not released.
+            if ( ScheduleStore::needs_recovery( $now ) && '' !== Lock::acquire( 'revivepress_light_reconcile', MINUTE_IN_SECONDS ) ) {
                 $this->reconciler->run( true );
             }
         }
@@ -204,24 +284,26 @@ final class Coordinator {
      * @return bool
      */
     private function has_next_tick() {
-        if ( function_exists( 'as_has_scheduled_action' ) ) {
-            return \as_has_scheduled_action( Scheduler::HOOK_TICK, array(), Scheduler::GROUP );
-        }
-        return (bool) \as_next_scheduled_action( Scheduler::HOOK_TICK, array(), Scheduler::GROUP );
+        return \as_has_scheduled_action( Scheduler::HOOK_TICK, array(), Scheduler::GROUP );
     }
 
     /**
      * The single recurring engine cycle.
      *
-     * @return void
+     * Also run on demand by `wp revivepress reconcile`.
+     *
+     * @since 2.1.1 Returns whether the pass ran.
+     *
+     * @return bool False when the migration still owns the cycle or another
+     *              cycle holds the lock.
      */
     public function tick() {
         // The migration owns the cycle until it completes.
         if ( !self::v2_enabled() ) {
-            return;
+            return false;
         }
         if ( !$this->lock() ) {
-            return;
+            return false;
         }
         try {
             // Rules arm their own schedules; the tick only keeps rows and
@@ -230,6 +312,7 @@ final class Coordinator {
         } finally {
             $this->unlock();
         }
+        return true;
     }
 
     /**
@@ -253,19 +336,16 @@ final class Coordinator {
     }
 
     /**
-     * Run one republish rule.
+     * Run one republish rule (Core\Rules\RuleEngine, free, in every build).
      *
-     * Dispatched through a filter so the engine layer stays decoupled from
-     * rule storage; Core\Rules\RuleEngine is the built-in handler and ships
-     * in every build. A tick nothing claims simply leaves the row for the
-     * reconciler to pick up.
+     * @since 2.1.1 Calls RuleEngine directly instead of the `revivepress/run_rule` filter.
      *
      * @param int $rule_id Rule ID.
      *
      * @return void
      */
     public function on_rule_tick( $rule_id ) {
-        $this->do_filter( 'run_rule', false, (int) $rule_id );
+        ( new RuleEngine() )->run_rule( (int) $rule_id );
     }
 
     /**

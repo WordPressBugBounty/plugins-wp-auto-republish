@@ -10,6 +10,7 @@
  */
 namespace RevivePress\Core;
 
+use RevivePress\Engine\Clock;
 use RevivePress\Helpers\Hooker;
 use RevivePress\Helpers\SettingsData;
 defined( 'ABSPATH' ) || exit;
@@ -62,8 +63,8 @@ class RepublishInfo {
             return $content;
         }
         // WordPress date and time formats, unless premium overrides them.
-        $format = get_option( 'date_format' ) . ' @ ' . get_option( 'time_format' );
-        $wpar_text = wp_kses_post( $this->get_data( 'wpar_republish_position_text' ) );
+        $format = Clock::display_format();
+        $wpar_text = wp_kses_post( $this->get_text( 'wpar_republish_position_text' ) );
         $local_date = date_i18n( $this->do_filter( 'published_date_format', $format ), $original_ts );
         $dateline = '<p id="rvp-pubdate">';
         $dateline .= '<span class="rvp-label">' . $wpar_text . '</span><span>' . esc_html( $local_date ) . '</span>';

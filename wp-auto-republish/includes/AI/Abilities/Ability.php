@@ -118,16 +118,6 @@ abstract class Ability {
 	}
 
 	/**
-	 * Whether the ability needs the premium build. Premium abilities are
-	 * not registered at all on the free build.
-	 *
-	 * @return bool
-	 */
-	public function is_premium() {
-		return false;
-	}
-
-	/**
 	 * Whether the ability needs a connected AI provider (Settings →
 	 * Connectors). Such abilities are left out entirely while no provider can
 	 * generate text, so AI apps and the Assistant never see a tool that can
@@ -228,10 +218,28 @@ abstract class Ability {
 					'show_in_rest' => true,
 					// Picked up by the official MCP adapter plugin only once
 					// the owner turns MCP on, same switch as our own endpoint.
-					'mcp'          => array( 'public' => (bool) Settings::get( 'mcp_enabled' ) ),
+					// Abilities that change things also need "Allow changes"
+					// (mcp_allow_write), as on our own endpoint (2.1.2).
+					'mcp'          => array( 'public' => $this->mcp_public() ),
 				),
 			)
 		);
+	}
+
+	/**
+	 * Whether the official MCP adapter may expose this ability: MCP is on
+	 * and the ability only reads, or the owner allows changes over MCP.
+	 *
+	 * @since 2.1.2
+	 *
+	 * @return bool
+	 */
+	private function mcp_public() {
+		if ( ! Settings::get( 'mcp_enabled' ) ) {
+			return false;
+		}
+
+		return $this->is_readonly() || (bool) Settings::get( 'mcp_allow_write' );
 	}
 
 	/* ------------------------------------------------------------------ *
@@ -271,24 +279,6 @@ abstract class Ability {
 	}
 
 	/**
-	 * Format a UTC MySQL datetime (or timestamp) as ISO 8601 in the site
-	 * timezone; empty input gives null.
-	 *
-	 * @param string|int|null $utc UTC `Y-m-d H:i:s` or Unix timestamp.
-	 *
-	 * @return string|null
-	 */
-	protected static function iso( $utc ) {
-		if ( empty( $utc ) || '0000-00-00 00:00:00' === $utc ) {
-			return null;
-		}
-
-		$ts = \is_numeric( $utc ) ? (int) $utc : \strtotime( $utc . ' UTC' );
-
-		return $ts ? \wp_date( DATE_ATOM, $ts ) : null;
-	}
-
-	/**
 	 * Compact post summary shared by every post-returning ability.
 	 *
 	 * @param \WP_Post $post Post.
@@ -301,8 +291,8 @@ abstract class Ability {
 			'title'       => \html_entity_decode( \get_the_title( $post ), ENT_QUOTES, 'UTF-8' ),
 			'type'        => $post->post_type,
 			'status'      => $post->post_status,
-			'published'   => self::iso( $post->post_date_gmt ),
-			'modified'    => self::iso( $post->post_modified_gmt ),
+			'published'   => Helpers::iso( $post->post_date_gmt ),
+			'modified'    => Helpers::iso( $post->post_modified_gmt ),
 			'url'         => \get_permalink( $post ),
 			'edit_url'    => \get_edit_post_link( $post->ID, 'raw' ),
 		);

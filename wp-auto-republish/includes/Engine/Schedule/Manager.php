@@ -20,8 +20,10 @@
 
 namespace RevivePress\Engine\Schedule;
 
+use RevivePress\Core\Rules\RuleStore;
 use RevivePress\Engine\Clock;
 use RevivePress\Engine\Recurrence;
+use RevivePress\Engine\SaveFilters;
 use RevivePress\Engine\ScheduleStore;
 use RevivePress\Engine\Scheduler;
 use RevivePress\Helpers\Hooker;
@@ -76,8 +78,44 @@ final class Manager {
 			return null;
 		}
 
-		$now    = Clock::now();
-		$run_at = Recurrence::first( $config, $now );
+		$now = Clock::now();
+
+		// A rule keeps counting its runs across saves (the builder resets
+		// the count when the schedule changes), so a series that already
+		// ended after N runs stays ended. A post's schedule saved in the
+		// editor is a new series and counts from zero (see below).
+		$rule        = 'rule' === $object_type ? RuleStore::get( $object_id ) : null;
+		$occurrences = $rule ? (int) $rule['occurrences'] : 0;
+
+		$run_at = Recurrence::first( $config, $now, $occurrences );
+
+		/**
+		 * Filters a slot the series has already used up (a run moved earlier
+		 * in the content calendar ran in its place): a repeating schedule
+		 * starts after it instead of running that occurrence again.
+		 *
+		 * @since 2.1.2
+		 *
+		 * @param int    $after       0 (no override).
+		 * @param string $object_type post|rule.
+		 * @param int    $object_id   Object ID.
+		 */
+		$after = (int) $this->do_filter( 'enable_after', 0, $object_type, $object_id );
+		if ( null !== $run_at && $after > $now && $run_at <= $after && Config::is_recurring( $config ) ) {
+			$run_at = Recurrence::next( $config, $after, $occurrences );
+		}
+
+		// A rule's one-time date that has already run stays finished:
+		// re-enabling the rule, "Regenerate schedule" or an update that
+		// keeps the date must not run it again a minute later.
+		if ( null !== $run_at && $rule && isset( $config['mode'] ) && 'date' === $config['mode'] ) {
+			// Only while the run count stands: saving a changed schedule
+			// resets it, so a newly chosen date runs even if it is earlier
+			// than the last run.
+			if ( (int) $rule['occurrences'] > 0 && (int) $rule['last_run_gmt'] >= $run_at ) {
+				$run_at = null;
+			}
+		}
 
 		if ( null === $run_at ) {
 			// Custom list exhausted or an unschedulable config.
@@ -93,15 +131,16 @@ final class Manager {
 		$row = $this->arm( $object_type, $object_id, $run_at, self::mode_for( $config ), 0, $source );
 
 		if ( $row && 'post' === $object_type ) {
+			// The row's count also holds earlier rule and manual runs of the
+			// post; "end after N runs" of this schedule starts from zero.
+			$row = ScheduleStore::update( 'post', $object_id, array( 'occurrences' => 0 ) );
+
 			$this->log( $object_id, array(
 				'action' => 'single_cron',
 				'info'   => sprintf(
 					/* translators: Date & time in localized format. */
 					\__( 'Single Scheduled at: %s', 'wp-auto-republish' ),
-					\wp_date(
-						\get_option( 'date_format' ) . ' @ ' . \get_option( 'time_format' ),
-						(int) $row['run_at_gmt']
-					)
+					\wp_date( Clock::display_format(), (int) $row['run_at_gmt'] )
 				),
 			) );
 		}
@@ -157,7 +196,7 @@ final class Manager {
 
 			if ( $row
 				&& in_array( $row['state'], array( ScheduleStore::ACTIVE, ScheduleStore::QUEUED, ScheduleStore::RUNNING ), true )
-				&& ( 0 === strpos( (string) $row['source'], 'rule:' ) || 'global' === (string) $row['source'] )
+				&& ( ScheduleStore::rule_id_from_source( $row['source'] ) || 'global' === (string) $row['source'] )
 			) {
 				return; // Pending run owned by a rule (or the v1 global cycle).
 			}
@@ -175,9 +214,13 @@ final class Manager {
 	 * @param int    $occurrences Executed occurrence count (already incremented).
 	 * @param string $source      Scheduling source (posts).
 	 *
+	 * @param bool   $finish      Apply the series' "when finished" status when
+	 *                            it ends (since 2.1.2; false after a run that
+	 *                            did not republish).
+	 *
 	 * @return array|null Row when re-armed, null when the series finished.
 	 */
-	public function re_arm( $object_type, $object_id, array $config, $occurrences, $source = '' ) {
+	public function re_arm( $object_type, $object_id, array $config, $occurrences, $source = '', $finish = true ) {
 		$object_type = ScheduleStore::sanitize_type( $object_type );
 		$object_id   = (int) $object_id;
 
@@ -206,7 +249,10 @@ final class Manager {
 
 		if ( null === $next ) {
 			$this->disable( $object_type, $object_id );
-			$this->finish_series( $object_type, $object_id, $config );
+
+			if ( $finish ) {
+				$this->finish_series( $object_type, $object_id, $config );
+			}
 
 			return null;
 		}
@@ -241,6 +287,15 @@ final class Manager {
 
 		$action_id = (int) $row['action_id'];
 
+		// Every write below is compare-and-set against the row as it was
+		// read: a worker may have run (or re-armed) the object meanwhile,
+		// and a blind write would bring a finished row back as pending.
+		$expect = array(
+			'state'      => $row['state'],
+			'action_id'  => $action_id,
+			'run_at_gmt' => (int) $row['run_at_gmt'],
+		);
+
 		if ( $action_id > 0 ) {
 			if ( ! $verify_exists || $this->scheduler->exists( $object_type, $object_id, $source ) ) {
 				// Action exists; make sure the row reflects the queued state.
@@ -248,7 +303,7 @@ final class Manager {
 					ScheduleStore::update( $object_type, $object_id, array(
 						'state'     => ScheduleStore::QUEUED,
 						'action_id' => $action_id,
-					) );
+					), $expect );
 				}
 
 				return true;
@@ -256,10 +311,15 @@ final class Manager {
 
 			// The recorded action was lost (DB restore, external cleanup,
 			// AS retention). Disarm the stale pointer; recreation follows.
-			ScheduleStore::update( $object_type, $object_id, array(
+			if ( ! ScheduleStore::update( $object_type, $object_id, array(
 				'state'     => ScheduleStore::ACTIVE,
 				'action_id' => 0,
-			) );
+			), $expect ) ) {
+				return false; // The row moved on meanwhile.
+			}
+
+			$expect['state']     = ScheduleStore::ACTIVE;
+			$expect['action_id'] = 0;
 		}
 
 		$new_id = $this->create_or_find_action( $object_type, $object_id, (int) $row['run_at_gmt'], $source );
@@ -270,12 +330,12 @@ final class Manager {
 			return false;
 		}
 
-		ScheduleStore::update( $object_type, $object_id, array(
+		// If the row moved on meanwhile, the new action finds nothing to
+		// claim and completes as a no-op.
+		return (bool) ScheduleStore::update( $object_type, $object_id, array(
 			'state'     => ScheduleStore::QUEUED,
 			'action_id' => (int) $new_id,
-		) );
-
-		return true;
+		), $expect );
 	}
 
 	/**
@@ -307,9 +367,10 @@ final class Manager {
 	/**
 	 * Resolve the schedule config for an object.
 	 *
-	 * Posts read their config meta; rules resolve through a filter so the
-	 * premium rules table can supply the config without coupling the free
-	 * engine to premium code.
+	 * Posts read their config meta; rules read their row (a disabled rule
+	 * resolves to the defaults, which disarm it).
+	 *
+	 * @since 2.1.1 Rules read RuleStore directly instead of the `revivepress/rule_schedule_config` filter.
 	 *
 	 * @param string $object_type post|rule.
 	 * @param int    $object_id   Object ID.
@@ -318,9 +379,17 @@ final class Manager {
 	 */
 	public function resolve_config( $object_type, $object_id ) {
 		if ( 'rule' === ScheduleStore::sanitize_type( $object_type ) ) {
-			$config = $this->do_filter( 'rule_schedule_config', null, (int) $object_id );
+			$rule = RuleStore::get( (int) $object_id );
 
-			return is_array( $config ) ? $config : null;
+			if ( ! $rule ) {
+				return null;
+			}
+
+			if ( 1 !== (int) $rule['enabled'] ) {
+				return Config::defaults(); // Disabled rule → disarm.
+			}
+
+			return RuleStore::schedule_from_config( RuleStore::decode_config( $rule ) );
 		}
 
 		return Config::get( (int) $object_id );
@@ -344,7 +413,7 @@ final class Manager {
 	public function resolve_run_config( $object_type, $object_id, $source ) {
 		$source = (string) $source;
 
-		if ( 'post' === ScheduleStore::sanitize_type( $object_type ) && ( 0 === strpos( $source, 'rule:' ) || 'global' === $source ) ) {
+		if ( 'post' === ScheduleStore::sanitize_type( $object_type ) && ( ScheduleStore::rule_id_from_source( $source ) || 'global' === $source ) ) {
 			return null;
 		}
 
@@ -386,21 +455,21 @@ final class Manager {
 			return;
 		}
 
+		// Never take a post out of the Trash (or touch an unsaved one).
+		$current = \get_post_status( (int) $post_id );
+		if ( ! $current || in_array( $current, array( 'trash', 'auto-draft' ), true ) ) {
+			return;
+		}
+
 		// This runs from Action Scheduler (no user), where kses is active:
 		// re-saving the post would strip iframes/scripts from its content.
-		$had_kses = false !== \has_filter( 'content_save_pre', 'wp_filter_post_kses' );
-		\kses_remove_filters();
-
-		try {
-			\wp_update_post( array(
-				'ID'          => (int) $post_id,
-				'post_status' => $status,
+		SaveFilters::suspend( function () use ( $post_id, $status ) {
+			return \wp_update_post( array(
+				'ID'            => (int) $post_id,
+				'post_status'   => $status,
+				'page_template' => '', // Keep the stored template (see StrategyUpdate::execute()).
 			) );
-		} finally {
-			if ( $had_kses ) {
-				\kses_init_filters();
-			}
-		}
+		} );
 	}
 
 	/**

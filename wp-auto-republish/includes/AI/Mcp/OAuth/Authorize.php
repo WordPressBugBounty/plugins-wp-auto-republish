@@ -6,8 +6,12 @@
  * REST so the normal wp-login cookie flow can sign the user in first.
  *
  * Order of checks follows RFC 6749 §4.1.2.1: while the client or its
- * redirect URI are unknown, errors are shown on the page (never redirected);
- * once both are verified, errors go back to the client as `?error=…`.
+ * redirect URI are unknown, errors are shown on the page (never redirected).
+ * Other errors in the request, found before the user has signed in and
+ * approved, are also shown on the page, with a "Return to the app" link
+ * carrying `?error=…` (never an automatic redirect: dynamic registration is
+ * open, so that would be an open redirect). Errors after consent go back to
+ * the client as `?error=…`.
  *
  * The consent screen is a small standalone page: it cannot be framed
  * (X-Frame-Options DENY, CSP frame-ancestors 'none'), is not indexed, is
@@ -68,19 +72,23 @@ final class Authorize {
 			return;
 		}
 
-		// 2. Everything else: errors go back to the client.
+		// 2. Everything else. These checks run before the user has signed in
+		// and approved, and anyone can register a client with dynamic
+		// registration, so an automatic redirect here would be an open
+		// redirect on this site's domain. Show the error on this page with a
+		// link back to the app instead (2.1.2).
 		if ( 'code' !== $p['response_type'] ) {
-			$this->redirect_error( $p, 'unsupported_response_type', 'Only response_type=code is supported.' );
+			$this->request_error( $p, 'unsupported_response_type', 'Only response_type=code is supported.' );
 			return;
 		}
 
 		if ( 'S256' !== $p['code_challenge_method'] || ! \preg_match( '/^[A-Za-z0-9_-]{43}$/', $p['code_challenge'] ) ) {
-			$this->redirect_error( $p, 'invalid_request', 'PKCE with code_challenge_method=S256 is required.' );
+			$this->request_error( $p, 'invalid_request', 'PKCE with code_challenge_method=S256 is required.' );
 			return;
 		}
 
 		if ( '' !== $p['resource'] && ! Metadata::same_resource( $p['resource'], Metadata::resource() ) ) {
-			$this->redirect_error( $p, 'invalid_target', 'resource must be ' . Metadata::resource() );
+			$this->request_error( $p, 'invalid_target', 'resource must be ' . Metadata::resource() );
 			return;
 		}
 
@@ -88,7 +96,7 @@ final class Authorize {
 		$requested = \array_filter( (array) $requested );
 		$unknown   = \array_diff( $requested, array( Store::SCOPE_READ, Store::SCOPE_WRITE ) );
 		if ( $unknown ) {
-			$this->redirect_error( $p, 'invalid_scope', 'Supported scopes: ' . Store::SCOPE_READ . ' ' . Store::SCOPE_WRITE );
+			$this->request_error( $p, 'invalid_scope', 'Supported scopes: ' . Store::SCOPE_READ . ' ' . Store::SCOPE_WRITE );
 			return;
 		}
 
@@ -231,6 +239,32 @@ final class Authorize {
 				'state'             => $p['state'],
 				'iss'               => Metadata::issuer(),
 			)
+		);
+	}
+
+	/**
+	 * Error in the connection request itself, found before the user signed
+	 * in and approved: shown on this page with a "Return to the app" link
+	 * (the OAuth error for the client) instead of redirecting automatically.
+	 *
+	 * @since 2.1.2
+	 *
+	 * @param array  $p           Params.
+	 * @param string $error       OAuth error code.
+	 * @param string $description Description (English, for the client).
+	 *
+	 * @return void
+	 */
+	private function request_error( array $p, $error, $description ) {
+		$this->page_error(
+			\__( 'Invalid connection request', 'wp-auto-republish' ),
+			\sprintf(
+				/* translators: %s: technical reason sent by the server, in English. */
+				\__( 'The AI app sent a connection request this site cannot accept (%s). Start the connection again from your AI app, or contact its developer if this keeps happening.', 'wp-auto-republish' ),
+				$description
+			),
+			400,
+			$this->error_url( $p, $error, $description )
 		);
 	}
 
@@ -380,7 +414,7 @@ final class Authorize {
 					</span>
 				</label>
 			<?php elseif ( ! Settings::get( 'mcp_allow_write' ) ) : ?>
-				<p class="muted"><?php \esc_html_e( 'Changes are turned off for AI apps in RevivePress → AI, so this connection is read-only.', 'wp-auto-republish' ); ?></p>
+				<p class="muted"><?php \esc_html_e( 'Changes are turned off for AI apps in RevivePress → AI Tools, so this connection is read-only.', 'wp-auto-republish' ); ?></p>
 			<?php endif; ?>
 
 			<p class="actions">
@@ -388,7 +422,7 @@ final class Authorize {
 				<button type="submit" name="decision" value="deny" class="button"><?php \esc_html_e( 'Deny', 'wp-auto-republish' ); ?></button>
 			</p>
 		</form>
-		<p class="muted small"><?php \esc_html_e( 'You can disconnect this app at any time in RevivePress → AI.', 'wp-auto-republish' ); ?></p>
+		<p class="muted small"><?php \esc_html_e( 'You can disconnect this app at any time in RevivePress → AI Tools.', 'wp-auto-republish' ); ?></p>
 		<?php
 		$this->render( \__( 'Connect an AI app', 'wp-auto-republish' ), (string) \ob_get_clean() );
 	}

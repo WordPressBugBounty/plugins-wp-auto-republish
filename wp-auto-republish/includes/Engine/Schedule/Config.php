@@ -221,13 +221,17 @@ final class Config {
     /**
      * Sanitize a value against an allow-list.
      *
+     * Also used by RuleStore::sanitize_config().
+     *
+     * @since 2.1.1 Public.
+     *
      * @param mixed    $value   Raw value (null = not supplied).
      * @param string[] $allowed Allowed keys.
      * @param string   $default Fallback (must be in $allowed).
      *
      * @return string
      */
-    private static function enum( $value, array $allowed, $default ) {
+    public static function enum( $value, array $allowed, $default ) {
         $value = ( null === $value ? $default : sanitize_key( $value ) );
         return ( in_array( $value, $allowed, true ) ? $value : $default );
     }
@@ -452,6 +456,28 @@ final class Config {
             'recurring',
             'custom'
         ), true );
+    }
+
+    /**
+     * Whether a saved schedule starts a new series, so "End after N runs"
+     * and the "already ran" guard of a one-time date count from zero.
+     * A one-time date is new only when its date or time changes.
+     *
+     * @since 2.1.2
+     *
+     * @param array $old Stored schedule.
+     * @param array $new Saved schedule.
+     *
+     * @return bool
+     */
+    public static function starts_new_series( array $old, array $new ) {
+        $old = self::sanitize( $old );
+        $new = self::sanitize( $new );
+        if ( 'date' === $new['mode'] && 'date' === $old['mode'] ) {
+            return (string) $old['on_date'] !== (string) $new['on_date'] || self::to_hhmm( $old['at_time'] ) !== self::to_hhmm( $new['at_time'] );
+        }
+        return $old != $new;
+        // phpcs:ignore Universal.Operators.StrictComparisons -- key order may differ.
     }
 
     /**
